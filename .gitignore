@@ -1,0 +1,43 @@
+# General
+.DS_Store
+Thumbs.db
+
+# VS Code
+
+
+# Go
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+
+# Dependency directories (remove these lines if you check in dependencies)
+vendor/
+
+# Go workspace file
+go.work
+
+# Node / JS
+node_modules/
+npm-debug.log
+yarn-error.log
+dist/
+build/
+coverage/
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Certificates (Secrets)
+*.pem
+*.key
