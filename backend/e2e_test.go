@@ -17,7 +17,7 @@ import (
 
 func TestE2E(t *testing.T) {
 	// 1. Build and start the server
-	cmd := exec.Command("go", "run", "main.go")
+	cmd := exec.Command("go", "run", ".")
 	// Ensure we kill the server when test ends
 	defer func() {
 		if cmd.Process != nil {

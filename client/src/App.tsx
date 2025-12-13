@@ -14,8 +14,8 @@ export function App() {
   const [status, setStatus] = useState<string>("Disconnected");
   const transportRef = useRef<WebTransport>(null);
 
-  const [echoInput, setEchoInput] = useState("");
-  const [echoResponses, setEchoResponses] = useState<string[]>([]);
+  const [docText, setDocText] = useState("Type here to sync...");
+  const [serverText, setServerText] = useState("");
 
   const connect = async () => {
     try {
@@ -28,7 +28,6 @@ export function App() {
         const data = await response.json();
         const certHash = data.hash;
 
-        // Hash verified via 'openssl x509 -in localhost.pem -outform DER | openssl dgst -sha256'
         const transport = new WebTransport("https://localhost:4433/counter", {
           serverCertificateHashes: [
             {
@@ -82,25 +81,30 @@ export function App() {
     }
   };
 
-  const sendMessage = async () => {
-    if (!transportRef.current || !echoInput) return;
+  const syncDocument = async (text: string) => {
+    if (!transportRef.current) return;
     try {
       const stream = await transportRef.current.createBidirectionalStream();
       const writer = stream.writable.getWriter();
       const reader = stream.readable.getReader();
 
-      await writer.write(new TextEncoder().encode(echoInput));
+      await writer.write(new TextEncoder().encode(text));
       await writer.close();
 
-      const { value, done } = await reader.read();
-      if (!done && value) {
-        setEchoResponses(prev => [...prev.slice(-9), new TextDecoder().decode(value)]);
+      const { value } = await reader.read();
+      if (value) {
+        setServerText(new TextDecoder().decode(value));
       }
-      setEchoInput("");
     } catch (e) {
-      console.error("Send message failed", e);
+      console.error("Sync failed", e);
     }
-  }
+  };
+
+  const handleDocChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const newText = e.target.value;
+    setDocText(newText);
+    syncDocument(newText);
+  };
 
   useEffect(() => {
     return () => {
@@ -126,23 +130,30 @@ export function App() {
         {status === 'Disconnected' ? 'Start QUIC Stream' : 'Running...'}
       </button>
 
-      <h3>Echo Test (Bidirectional):</h3>
-      <div style={{ marginBottom: '20px' }}>
-        <input
-          type="text"
-          value={echoInput}
-          onChange={(e) => setEchoInput(e.target.value)}
-          placeholder="Type message..."
-          style={{ padding: '5px', marginRight: '10px' }}
-          disabled={!status.includes('Connected')}
-        />
-        <button onClick={sendMessage} disabled={!status.includes('Connected') || !echoInput}>
-          Send
-        </button>
-        <div style={{ marginTop: '10px', background: '#eef', padding: '10px', borderRadius: '5px' }}>
-          {echoResponses.map((msg, i) => (
-            <div key={i}>{msg}</div>
-          ))}
+      <h3>Shared Document (Bidirectional Echo):</h3>
+      <div style={{ marginBottom: '20px', display: 'flex', gap: '20px' }}>
+        <div style={{ flex: 1 }}>
+          <label style={{ display: 'block', marginBottom: '5px' }}>Your Version:</label>
+          <textarea
+            value={docText}
+            onChange={handleDocChange}
+            disabled={!status.includes('Connected')}
+            style={{ width: '100%', height: '100px', padding: '10px' }}
+          />
+        </div>
+        <div style={{ flex: 1 }}>
+          <label style={{ display: 'block', marginBottom: '5px', color: 'black' }}>Server Echo:</label>
+          <div style={{
+            width: '100%',
+            height: '100px',
+            padding: '10px',
+            background: '#eef',
+            borderRadius: '4px',
+            whiteSpace: 'pre-wrap',
+            color: 'black'
+          }}>
+            {serverText}
+          </div>
         </div>
       </div>
 
@@ -154,7 +165,7 @@ export function App() {
         minHeight: '200px'
       }}>
         {messages.map((msg, i) => (
-          <div key={i} style={{ borderBottom: '1px solid #ddd' }}>
+          <div key={i} style={{ borderBottom: '1px solid #ddd', color: 'black' }}>
             {msg}
           </div>
         ))}
