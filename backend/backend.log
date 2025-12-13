@@ -1,8 +1,0 @@
-
---- COPY THIS HASH TO FRONTEND ---
-bd3174565104d55aa9cee072d9abeecabcaeff98238f804cb8fbd709bf2275f8
-----------------------------------
-
-2025/12/13 20:32:49 Listening on :4433 (QUIC)
-2025/12/13 20:32:49 Listening on :4433 (TCP/HTTPS)
-2025/12/13 20:32:49 failed to sufficiently increase receive buffer size (was: 208 kiB, wanted: 7168 kiB, got: 416 kiB). See https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes for details.

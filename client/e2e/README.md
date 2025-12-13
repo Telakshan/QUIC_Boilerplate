@@ -1,19 +1,18 @@
 # Frontend E2E Test
 
-This test verifies the WebTransport connection and bidirectional echo functionality.
+This test verifies the WebTransport connection and bidirectional echo functionality using Puppeteer.
 
 ## Prerequisites
 
-- Python 3.x
-- Playwright: `pip install playwright`
-- Playwright browsers: `playwright install chromium`
+- Bun
+- Puppeteer (installed via `bun add puppeteer` in `client/`)
 
 ## Running the Test
 
 1. Start the backend:
    ```bash
    cd backend
-   go run main.go
+   go run .
    ```
 
 2. Start the frontend:
@@ -24,5 +23,6 @@ This test verifies the WebTransport connection and bidirectional echo functional
 
 3. Run the test:
    ```bash
-   python client/e2e/test_echo.py
+   cd client
+   bun run e2e/test_puppeteer.js
    ```

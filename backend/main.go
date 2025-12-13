@@ -18,8 +18,10 @@ import (
 
 func main() {
 
-	certFile := "certs/localhost.pem"
-	keyFile := "certs/localhost-key.pem"
+	certFile, keyFile, err := generateCert()
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
@@ -34,8 +36,7 @@ func main() {
 
 	wt := webtransport.Server{
 		H3: http3.Server{
-			Addr:            ":4433",
-			EnableDatagrams: true,
+			Addr: ":4433",
 		},
 		CheckOrigin: func(r *http.Request) bool {
 			return true
@@ -65,7 +66,6 @@ func main() {
 
 	wt.H3.TLSConfig = tlsConfig
 
-	log.Printf("EnableDatagrams: %v", wt.H3.EnableDatagrams)
 	log.Println("Listening on :4433 (QUIC)")
 
 	// Start TCP server for HTTPS requests (required for fetch /cert-hash)
