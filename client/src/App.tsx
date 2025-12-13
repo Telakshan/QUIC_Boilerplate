@@ -14,6 +14,8 @@ export function App() {
   const [status, setStatus] = useState<string>("Disconnected");
   const transportRef = useRef<WebTransport>(null);
 
+  const [echoInput, setEchoInput] = useState("");
+  const [echoResponses, setEchoResponses] = useState<string[]>([]);
 
   const connect = async () => {
     try {
@@ -24,11 +26,9 @@ export function App() {
         const response = await fetch("https://localhost:4433/cert-hash");
         if (!response.ok) throw new Error("Failed to fetch cert hash");
         const data = await response.json();
-        // const certHash = data.hash;
+        const certHash = data.hash;
 
         // Hash verified via 'openssl x509 -in localhost.pem -outform DER | openssl dgst -sha256'
-        const certHash = "9a7d456768f69bec2f75ec8c8e85c551c33e657401b676d1ab521911cdaf4d22";
-
         const transport = new WebTransport("https://localhost:4433/counter", {
           serverCertificateHashes: [
             {
@@ -82,6 +82,26 @@ export function App() {
     }
   };
 
+  const sendMessage = async () => {
+    if (!transportRef.current || !echoInput) return;
+    try {
+      const stream = await transportRef.current.createBidirectionalStream();
+      const writer = stream.writable.getWriter();
+      const reader = stream.readable.getReader();
+
+      await writer.write(new TextEncoder().encode(echoInput));
+      await writer.close();
+
+      const { value, done } = await reader.read();
+      if (!done && value) {
+        setEchoResponses(prev => [...prev.slice(-9), new TextDecoder().decode(value)]);
+      }
+      setEchoInput("");
+    } catch (e) {
+      console.error("Send message failed", e);
+    }
+  }
+
   useEffect(() => {
     return () => {
       if (transportRef.current) {
@@ -105,6 +125,26 @@ export function App() {
       >
         {status === 'Disconnected' ? 'Start QUIC Stream' : 'Running...'}
       </button>
+
+      <h3>Echo Test (Bidirectional):</h3>
+      <div style={{ marginBottom: '20px' }}>
+        <input
+          type="text"
+          value={echoInput}
+          onChange={(e) => setEchoInput(e.target.value)}
+          placeholder="Type message..."
+          style={{ padding: '5px', marginRight: '10px' }}
+          disabled={!status.includes('Connected')}
+        />
+        <button onClick={sendMessage} disabled={!status.includes('Connected') || !echoInput}>
+          Send
+        </button>
+        <div style={{ marginTop: '10px', background: '#eef', padding: '10px', borderRadius: '5px' }}>
+          {echoResponses.map((msg, i) => (
+            <div key={i}>{msg}</div>
+          ))}
+        </div>
+      </div>
 
       <h3>Incoming Data (Server Push):</h3>
       <div style={{

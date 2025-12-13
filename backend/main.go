@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"time"
@@ -33,7 +34,8 @@ func main() {
 
 	wt := webtransport.Server{
 		H3: http3.Server{
-			Addr: ":4433",
+			Addr:            ":4433",
+			EnableDatagrams: true,
 		},
 		CheckOrigin: func(r *http.Request) bool {
 			return true
@@ -63,6 +65,7 @@ func main() {
 
 	wt.H3.TLSConfig = tlsConfig
 
+	log.Printf("EnableDatagrams: %v", wt.H3.EnableDatagrams)
 	log.Println("Listening on :4433 (QUIC)")
 
 	// Start TCP server for HTTPS requests (required for fetch /cert-hash)
@@ -75,7 +78,7 @@ func main() {
 
 	// WebTransport requires HTTP/3 (QUIC), which mandates TLS.
 	// We use the generated localhost certificates.
-	if err := wt.H3.ListenAndServe(); err != nil {
+	if err := wt.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -83,33 +86,51 @@ func main() {
 func handleSession(session *webtransport.Session) {
 	defer session.CloseWithError(0, "session closed")
 
-	stream, error := session.OpenUniStream()
-	if error != nil {
-		log.Printf("error opening stream: %s", error)
-		return
-	}
-	defer stream.Close()
-
-	fmt.Println("Client connected")
-
-	ticker := time.NewTicker(1 * time.Second)
-	counter := 0
-
-	for {
-		select {
-		case <-session.Context().Done():
-			fmt.Println("Client disconnected")
+	// Start the counter stream (Server -> Client)
+	go func() {
+		stream, error := session.OpenUniStream()
+		if error != nil {
+			log.Printf("error opening stream: %s", error)
 			return
-		case <-ticker.C:
-			counter++
-			msg := fmt.Sprintf("Counter: %d", counter)
+		}
+		defer stream.Close()
 
-			_, err := stream.Write([]byte(msg))
-			if err != nil {
-				log.Printf("error writing to stream: %s", err)
+		fmt.Println("Client connected")
+
+		ticker := time.NewTicker(1 * time.Second)
+		counter := 0
+
+		for {
+			select {
+			case <-session.Context().Done():
+				fmt.Println("Client disconnected")
 				return
+			case <-ticker.C:
+				counter++
+				msg := fmt.Sprintf("Counter: %d", counter)
+
+				_, err := stream.Write([]byte(msg))
+				if err != nil {
+					log.Printf("error writing to stream: %s", err)
+					return
+				}
 			}
 		}
-	}
+	}()
 
+	// Accept incoming streams (Client -> Server) and echo back
+	for {
+		stream, err := session.AcceptStream(session.Context())
+		if err != nil {
+			log.Printf("failed to accept stream: %v", err)
+			return
+		}
+		go func(str *webtransport.Stream) {
+			defer str.Close()
+			_, err := io.Copy(str, str)
+			if err != nil {
+				log.Printf("echo failed: %v", err)
+			}
+		}(stream)
+	}
 }

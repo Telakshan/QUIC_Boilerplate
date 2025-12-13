@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"io"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
 )
 
@@ -76,6 +78,9 @@ func TestE2E(t *testing.T) {
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
 		},
+		QUICConfig: &quic.Config{
+			EnableDatagrams: true,
+		},
 	}
 
 	_, conn, err := dialer.Dial(context.Background(), "https://127.0.0.1:4433/counter", nil)
@@ -85,4 +90,48 @@ func TestE2E(t *testing.T) {
 	defer conn.CloseWithError(0, "closing")
 
 	t.Log("Successfully connected via WebTransport!")
+
+	// 3. Test Echo (Bidirectional Stream)
+	stream, err := conn.OpenStreamSync(context.Background())
+	if err != nil {
+		t.Fatalf("Failed to open bidirectional stream: %v", err)
+	}
+	defer stream.Close()
+
+	msg := "Hello WebTransport"
+	if _, err := stream.Write([]byte(msg)); err != nil {
+		t.Fatalf("Failed to write to stream: %v", err)
+	}
+	// Close write side to signal we are done sending
+	stream.Close()
+
+	buf := make([]byte, len(msg))
+	n, err := stream.Read(buf)
+	if err != nil && err != io.EOF {
+		t.Fatalf("Failed to read from stream: %v", err)
+	}
+	// If we got EOF, we might still have data
+	if n != len(msg) {
+		t.Fatalf("Expected %d bytes, got %d (err: %v)", len(msg), n, err)
+	}
+
+	if string(buf[:n]) != msg {
+		t.Errorf("Expected echo message %q, got %q", msg, string(buf))
+	} else {
+		t.Log("Bidirectional echo test passed!")
+	}
+
+	// 4. Test Counter (Unidirectional Stream from Server)
+	// We need to accept the stream the server opens
+	uniStream, err := conn.AcceptUniStream(context.Background())
+	if err != nil {
+		t.Fatalf("Failed to accept unidirectional stream: %v", err)
+	}
+
+	uniBuf := make([]byte, 1024)
+	n2, err := uniStream.Read(uniBuf)
+	if err != nil {
+		t.Fatalf("Failed to read from uni stream: %v", err)
+	}
+	t.Logf("Received from server: %s", string(uniBuf[:n2]))
 }

@@ -3,7 +3,7 @@
 Thumbs.db
 
 # VS Code
-
+.vscode/
 
 # Go
 # Binaries for programs and plugins
@@ -41,3 +41,10 @@ coverage/
 # Certificates (Secrets)
 *.pem
 *.key
+backend/certs/
+
+# Logs
+*.log
+
+# Backend binaries
+backend/main
