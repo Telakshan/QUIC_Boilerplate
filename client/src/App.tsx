@@ -74,7 +74,13 @@ export function App() {
         if (done) break;
 
         const text = decoder.decode(value);
-        setMessages(prev => [...prev.slice(-9), text]); // Keep last 10 messages
+        if (text.startsWith("Counter:")) {
+          setMessages(prev => [...prev.slice(-9), text]);
+        } else {
+          // It's a document update from the server (broadcast)
+          setDocText(text);
+          setServerText(text);
+        }
       }
     } catch (e) {
       console.error("Stream error", e);
@@ -86,15 +92,10 @@ export function App() {
     try {
       const stream = await transportRef.current.createBidirectionalStream();
       const writer = stream.writable.getWriter();
-      const reader = stream.readable.getReader();
+      // We don't read from this stream anymore, the update comes via broadcast (UniStream)
 
       await writer.write(new TextEncoder().encode(text));
       await writer.close();
-
-      const { value } = await reader.read();
-      if (value) {
-        setServerText(new TextDecoder().decode(value));
-      }
     } catch (e) {
       console.error("Sync failed", e);
     }

@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"crypto/sha256"
@@ -83,14 +84,57 @@ func main() {
 	}
 }
 
+// Hub maintains the set of active clients
+type Hub struct {
+	sessions map[*webtransport.Session]bool
+	mu       sync.Mutex
+}
+
+var hub = Hub{
+	sessions: make(map[*webtransport.Session]bool),
+}
+
+func (h *Hub) Register(s *webtransport.Session) {
+	h.mu.Lock()
+	h.sessions[s] = true
+	h.mu.Unlock()
+}
+
+func (h *Hub) Unregister(s *webtransport.Session) {
+	h.mu.Lock()
+	delete(h.sessions, s)
+	h.mu.Unlock()
+}
+
+// Broadcast sends a message to all connected clients (UniStream)
+func (h *Hub) Broadcast(msg []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for s := range h.sessions {
+		go func(sess *webtransport.Session) {
+			// Open a new unidirectional stream for the update
+			stream, err := sess.OpenUniStream()
+			if err != nil {
+				return
+			}
+			defer stream.Close()
+			stream.Write(msg)
+		}(s)
+	}
+}
+
 func handleSession(session *webtransport.Session) {
-	defer session.CloseWithError(0, "session closed")
+	hub.Register(session)
+	defer func() {
+		hub.Unregister(session)
+		session.CloseWithError(0, "session closed")
+	}()
 
 	// Start the counter stream (Server -> Client)
 	go func() {
-		stream, error := session.OpenUniStream()
-		if error != nil {
-			log.Printf("error opening stream: %s", error)
+		stream, err := session.OpenUniStream()
+		if err != nil {
+			log.Printf("error opening stream: %s", err)
 			return
 		}
 		defer stream.Close()
@@ -108,17 +152,16 @@ func handleSession(session *webtransport.Session) {
 			case <-ticker.C:
 				counter++
 				msg := fmt.Sprintf("Counter: %d", counter)
-
+				// We don't use broadcast here, just local stream to this client
 				_, err := stream.Write([]byte(msg))
 				if err != nil {
-					log.Printf("error writing to stream: %s", err)
 					return
 				}
 			}
 		}
 	}()
 
-	// Accept incoming streams (Client -> Server) and echo back
+	// Accept incoming streams (Client -> Server) and BROADCAST to all
 	for {
 		stream, err := session.AcceptStream(session.Context())
 		if err != nil {
@@ -127,10 +170,20 @@ func handleSession(session *webtransport.Session) {
 		}
 		go func(str *webtransport.Stream) {
 			defer str.Close()
-			_, err := io.Copy(str, str)
+			// Read the whole message (document update)
+			buf, err := io.ReadAll(str)
 			if err != nil {
-				log.Printf("echo failed: %v", err)
+				log.Printf("read failed: %v", err)
+				return
 			}
+
+			// Broadcast this message to EVERYONE (including sender)
+			// Protocol: Send raw text. The client distinguishes based on content or context?
+			// To be safe, let's prefix or rely on the client handle.
+			// Currently client "readStream" handles Counter.
+			// Counter starts with "Counter: ".
+			// If we send raw text, client needs to handle it.
+			hub.Broadcast(buf)
 		}(stream)
 	}
 }
