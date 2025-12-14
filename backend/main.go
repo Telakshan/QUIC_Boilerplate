@@ -84,14 +84,16 @@ func main() {
 	}
 }
 
-// Hub maintains the set of active clients
+// Hub maintains the set of active clients and message history
 type Hub struct {
 	sessions map[*webtransport.Session]bool
+	history  [][]byte
 	mu       sync.Mutex
 }
 
 var hub = Hub{
 	sessions: make(map[*webtransport.Session]bool),
+	history:  make([][]byte, 0),
 }
 
 func (h *Hub) Register(s *webtransport.Session) {
@@ -106,11 +108,25 @@ func (h *Hub) Unregister(s *webtransport.Session) {
 	h.mu.Unlock()
 }
 
-// Broadcast sends a message to all connected clients (UniStream)
-func (h *Hub) Broadcast(msg []byte) {
+func (h *Hub) GetHistory() [][]byte {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// Return a copy to be safe
+	dst := make([][]byte, len(h.history))
+	copy(dst, h.history)
+	return dst
+}
+
+// Broadcast sends a message to all connected clients EXCEPT the sender
+func (h *Hub) Broadcast(msg []byte, exclude *webtransport.Session) {
+	h.mu.Lock()
+	h.history = append(h.history, msg) // Store update
+	defer h.mu.Unlock()
+
 	for s := range h.sessions {
+		if s == exclude {
+			continue
+		}
 		go func(sess *webtransport.Session) {
 			// Open a new unidirectional stream for the update
 			stream, err := sess.OpenUniStream()
@@ -129,6 +145,19 @@ func handleSession(session *webtransport.Session) {
 		hub.Unregister(session)
 		session.CloseWithError(0, "session closed")
 	}()
+
+	// Send existing history to the new client
+	history := hub.GetHistory()
+	for _, msg := range history {
+		go func(m []byte) {
+			stream, err := session.OpenUniStream()
+			if err != nil {
+				return
+			}
+			defer stream.Close()
+			stream.Write(m)
+		}(msg)
+	}
 
 	// Start the counter stream (Server -> Client)
 	go func() {
@@ -161,7 +190,7 @@ func handleSession(session *webtransport.Session) {
 		}
 	}()
 
-	// Accept incoming streams (Client -> Server) and BROADCAST to all
+	// Accept incoming streams (Client -> Server) and BROADCAST to all others
 	for {
 		stream, err := session.AcceptStream(session.Context())
 		if err != nil {
@@ -177,13 +206,8 @@ func handleSession(session *webtransport.Session) {
 				return
 			}
 
-			// Broadcast this message to EVERYONE (including sender)
-			// Protocol: Send raw text. The client distinguishes based on content or context?
-			// To be safe, let's prefix or rely on the client handle.
-			// Currently client "readStream" handles Counter.
-			// Counter starts with "Counter: ".
-			// If we send raw text, client needs to handle it.
-			hub.Broadcast(buf)
+			// Broadcast this message to EVERYONE ELSE
+			hub.Broadcast(buf, session)
 		}(stream)
 	}
 }

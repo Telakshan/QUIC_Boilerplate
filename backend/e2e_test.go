@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"io"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -91,47 +91,118 @@ func TestE2E(t *testing.T) {
 
 	t.Log("Successfully connected via WebTransport!")
 
-	// 3. Test Echo (Bidirectional Stream)
+	// 3. Test Broadcast (Client 1 -> Client 2)
+
+	// Connect Client 2
+	_, conn2, err := dialer.Dial(context.Background(), "https://127.0.0.1:4433/counter", nil)
+	if err != nil {
+		t.Fatalf("Failed to dial Client 2: %v", err)
+	}
+	defer conn2.CloseWithError(0, "closing")
+
+	// Client 1 sends update
 	stream, err := conn.OpenStreamSync(context.Background())
 	if err != nil {
 		t.Fatalf("Failed to open bidirectional stream: %v", err)
 	}
-	defer stream.Close()
-
-	msg := "Hello WebTransport"
+	// Note: We don't read from stream anymore, use fire-and-forget for updates
+	// But we must close it to trigger the server read completion
+	msg := "DocumentUpdatePayload"
 	if _, err := stream.Write([]byte(msg)); err != nil {
 		t.Fatalf("Failed to write to stream: %v", err)
 	}
-	// Close write side to signal we are done sending
 	stream.Close()
 
-	buf := make([]byte, len(msg))
-	n, err := stream.Read(buf)
-	if err != nil && err != io.EOF {
-		t.Fatalf("Failed to read from stream: %v", err)
-	}
-	// If we got EOF, we might still have data
-	if n != len(msg) {
-		t.Fatalf("Expected %d bytes, got %d (err: %v)", len(msg), n, err)
+	t.Log("Client 1 sent update")
+
+	// Client 2 should receive it via UniStream
+	// We might receive "Counter: ..." messages first, so we loop
+	found := false
+	timeout := time.After(5 * time.Second)
+
+	for !found {
+		select {
+		case <-timeout:
+			t.Fatal("Timeout waiting for broadcast message on Client 2")
+		default:
+			// Non-blocking accept if possible? No, AcceptUniStream blocks.
+			// But we have timeout via context?
+			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+			uniStream, err := conn2.AcceptUniStream(ctx)
+			cancel()
+
+			if err != nil {
+				// verify if timeout or error
+				continue
+			}
+
+			// Do NOT use ReadAll, because one stream (Counter) is long-lived and never closes!
+			// Detect stream type (Counter vs Update)
+			chunk := make([]byte, 1024)
+			n, err := uniStream.Read(chunk)
+			if err != nil && err != io.EOF {
+				continue
+			}
+
+			part := string(chunk[:n])
+			if len(part) >= 8 && part[:8] == "Counter:" {
+				continue
+			}
+
+			rest, _ := io.ReadAll(uniStream)
+			full := part + string(rest)
+
+			t.Logf("Client 2 received: %s", full)
+
+			if full == msg {
+				found = true
+				t.Log("Broadcast test passed!")
+			}
+		}
 	}
 
-	if string(buf[:n]) != msg {
-		t.Errorf("Expected echo message %q, got %q", msg, string(buf))
-	} else {
-		t.Log("Bidirectional echo test passed!")
-	}
-
-	// 4. Test Counter (Unidirectional Stream from Server)
-	// We need to accept the stream the server opens
-	uniStream, err := conn.AcceptUniStream(context.Background())
+	// 4. Test History (Client 3 connects and gets history)
+	_, conn3, err := dialer.Dial(context.Background(), "https://127.0.0.1:4433/counter", nil)
 	if err != nil {
-		t.Fatalf("Failed to accept unidirectional stream: %v", err)
+		t.Fatalf("Failed to dial Client 3: %v", err)
 	}
+	defer conn3.CloseWithError(0, "closing")
 
-	uniBuf := make([]byte, 1024)
-	n2, err := uniStream.Read(uniBuf)
-	if err != nil {
-		t.Fatalf("Failed to read from uni stream: %v", err)
+	foundHistory := false
+	timeoutHistory := time.After(5 * time.Second)
+
+	for !foundHistory {
+		select {
+		case <-timeoutHistory:
+			t.Fatal("Timeout waiting for history on Client 3")
+		default:
+			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+			uniStream, err := conn3.AcceptUniStream(ctx)
+			cancel()
+			if err != nil {
+				continue
+			}
+
+			chunk := make([]byte, 1024)
+			n, err := uniStream.Read(chunk)
+			if err != nil && err != io.EOF {
+				continue
+			}
+
+			part := string(chunk[:n])
+			if len(part) >= 8 && part[:8] == "Counter:" {
+				continue
+			}
+
+			rest, _ := io.ReadAll(uniStream)
+			full := part + string(rest)
+
+			t.Logf("Client 3 received: %s", full)
+
+			if full == msg {
+				foundHistory = true
+				t.Log("History test passed!")
+			}
+		}
 	}
-	t.Logf("Received from server: %s", string(uniBuf[:n2]))
 }

@@ -1,9 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { APITester } from "./APITester";
+import * as Y from "yjs";
 import "./index.css";
-
-import logo from "./logo.svg";
-import reactLogo from "./react.svg";
 
 function hexToUint8Array(hex: string) {
   return new Uint8Array(hex.match(/.{1,2}/g)!.map(byte => parseInt(byte, 16)));
@@ -15,8 +12,32 @@ export function App() {
   const [status, setStatus] = useState<string>("Disconnected");
   const transportRef = useRef<WebTransport>(null);
 
+  const yDocRef = useRef<Y.Doc>(new Y.Doc());
   const [docText, setDocText] = useState("Type here to sync...");
-  const [serverText, setServerText] = useState("");
+
+  // No separate serverText needed, docText IS the sync state
+
+  useEffect(() => {
+    const yDoc = yDocRef.current;
+    const yText = yDoc.getText('shared');
+
+    // Initial display
+    setDocText(yText.toString() || "Type here to sync...");
+
+    const updateHandler = (update: Uint8Array, origin: any) => {
+      // If origin is 'remote', it applied an update from server, so DON'T send it back.
+      if (origin !== 'remote') {
+        syncDocument(update);
+      }
+      setDocText(yText.toString());
+    };
+
+    yDoc.on('update', updateHandler);
+
+    return () => {
+      yDoc.off('update', updateHandler);
+    }
+  }, []);
 
   const connect = async () => {
     try {
@@ -50,7 +71,6 @@ export function App() {
         while (true) {
           const { value: stream, done } = await reader.read();
           if (done) break;
-          // Handle the individual stream
           readStream(stream);
         }
       } catch (err: any) {
@@ -67,21 +87,24 @@ export function App() {
 
   const readStream = async (stream: any) => {
     const reader = stream.getReader();
-    const decoder = new TextDecoder();
 
     try {
       while (true) {
-        const { value, done } = await reader.read();
+        const { value, done } = await reader.read(); // value is Uint8Array
         if (done) break;
 
-        const text = decoder.decode(value);
-        if (text.startsWith("Counter:")) {
+        // Check if it's "Counter:" text or Yjs binary
+        // "Counter:" is [67, 111, 117, 110, 116, 101, 114, 58]
+        // Yjs updates usually start with decoding struct, often not ASCII text logic
+
+        const prefix = new TextDecoder().decode(value.slice(0, 8));
+        if (prefix === "Counter:") {
+          const text = new TextDecoder().decode(value);
           setMessages(prev => [...prev.slice(-9), text]);
           setCount(parseInt(text.split(":")[1]));
         } else {
-          // It's a document update from the server (broadcast)
-          setDocText(text);
-          setServerText(text);
+          // Treat as Yjs Update
+          Y.applyUpdate(yDocRef.current, value, 'remote');
         }
       }
     } catch (e) {
@@ -89,14 +112,13 @@ export function App() {
     }
   };
 
-  const syncDocument = async (text: string) => {
+  const syncDocument = async (data: Uint8Array) => {
     if (!transportRef.current) return;
     try {
       const stream = await transportRef.current.createBidirectionalStream();
       const writer = stream.writable.getWriter();
-      // We don't read from this stream anymore, the update comes via broadcast (UniStream)
 
-      await writer.write(new TextEncoder().encode(text));
+      await writer.write(data);
       await writer.close();
     } catch (e) {
       console.error("Sync failed", e);
@@ -105,8 +127,13 @@ export function App() {
 
   const handleDocChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const newText = e.target.value;
-    setDocText(newText);
-    syncDocument(newText);
+    const yDoc = yDocRef.current;
+    const yText = yDoc.getText('shared');
+
+    yDoc.transact(() => {
+      yText.delete(0, yText.length);
+      yText.insert(0, newText);
+    });
   };
 
   useEffect(() => {
@@ -119,7 +146,7 @@ export function App() {
 
   return (
     <div style={{ padding: '20px', fontFamily: 'sans-serif' }}>
-      <h1>QUIC / WebTransport Boilerplate</h1>
+      <h1>QUIC / Yjs Real-Time Sync</h1>
 
       <h1>
         Counter: {count}
@@ -137,34 +164,20 @@ export function App() {
         {status === 'Disconnected' ? 'Start QUIC Stream' : 'Running...'}
       </button>
 
-      <h3>Shared Document (Bidirectional Echo):</h3>
+      <h3>Shared Document (Yjs + WebTransport):</h3>
       <div style={{ marginBottom: '20px', display: 'flex', gap: '20px' }}>
         <div style={{ flex: 1 }}>
-          <label style={{ display: 'block', marginBottom: '5px' }}>Your Version:</label>
           <textarea
             value={docText}
             onChange={handleDocChange}
             disabled={!status.includes('Connected')}
-            style={{ width: '100%', height: '100px', padding: '10px' }}
+            placeholder="Wait for connection..."
+            style={{ width: '100%', height: '300px', padding: '10px' }}
           />
-        </div>
-        <div style={{ flex: 1 }}>
-          <label style={{ display: 'block', marginBottom: '5px', color: 'black' }}>Server Echo:</label>
-          <div style={{
-            width: '100%',
-            height: '100px',
-            padding: '10px',
-            background: '#eef',
-            borderRadius: '4px',
-            whiteSpace: 'pre-wrap',
-            color: 'black'
-          }}>
-            {serverText}
-          </div>
         </div>
       </div>
 
-      <h3>Incoming Data (Server Push):</h3>
+      <h3>Incoming Messages:</h3>
       <div style={{
         background: '#f4f4f4',
         padding: '10px',
@@ -179,7 +192,6 @@ export function App() {
       </div>
     </div>
   );
-
 }
 
 export default App;
