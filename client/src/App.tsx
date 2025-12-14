@@ -11,6 +11,7 @@ function hexToUint8Array(hex: string) {
 
 export function App() {
   const [messages, setMessages] = useState<string[]>([]);
+  const [count, setCount] = useState<number>(0);
   const [status, setStatus] = useState<string>("Disconnected");
   const transportRef = useRef<WebTransport>(null);
 
@@ -76,6 +77,7 @@ export function App() {
         const text = decoder.decode(value);
         if (text.startsWith("Counter:")) {
           setMessages(prev => [...prev.slice(-9), text]);
+          setCount(parseInt(text.split(":")[1]));
         } else {
           // It's a document update from the server (broadcast)
           setDocText(text);
@@ -118,6 +120,10 @@ export function App() {
   return (
     <div style={{ padding: '20px', fontFamily: 'sans-serif' }}>
       <h1>QUIC / WebTransport Boilerplate</h1>
+
+      <h1>
+        Counter: {count}
+      </h1>
 
       <div style={{ marginBottom: '20px' }}>
         Status: <strong>{status}</strong>
