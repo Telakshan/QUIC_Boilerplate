@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"crypto/sha256"
@@ -13,9 +14,17 @@ import (
 	"encoding/hex"
 	"encoding/json"
 
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/webtransport-go"
 )
+
+var nextClientID int64
+
+type Client struct {
+	session *webtransport.Session
+	id      int64
+}
 
 func main() {
 
@@ -66,6 +75,10 @@ func main() {
 	}
 
 	wt.H3.TLSConfig = tlsConfig
+	wt.H3.QUICConfig = &quic.Config{
+		MaxIncomingStreams:    10000,
+		MaxIncomingUniStreams: 10000,
+	}
 
 	log.Println("Listening on :4433 (QUIC)")
 
@@ -86,25 +99,33 @@ func main() {
 
 // Hub maintains the set of active clients and message history
 type Hub struct {
-	sessions map[*webtransport.Session]bool
+	sessions map[*Client]bool
 	history  [][]byte
 	mu       sync.Mutex
 }
 
 var hub = Hub{
-	sessions: make(map[*webtransport.Session]bool),
+	sessions: make(map[*Client]bool),
 	history:  make([][]byte, 0),
 }
 
-func (h *Hub) Register(s *webtransport.Session) {
+func (h *Hub) Register(s *webtransport.Session) *Client {
 	h.mu.Lock()
-	h.sessions[s] = true
-	h.mu.Unlock()
+	defer h.mu.Unlock()
+
+	newID := atomic.AddInt64(&nextClientID, 1)
+	client := &Client{
+		id:      newID,
+		session: s,
+	}
+
+	h.sessions[client] = true
+	return client
 }
 
-func (h *Hub) Unregister(s *webtransport.Session) {
+func (h *Hub) Unregister(c *Client) {
 	h.mu.Lock()
-	delete(h.sessions, s)
+	delete(h.sessions, c)
 	h.mu.Unlock()
 }
 
@@ -118,13 +139,13 @@ func (h *Hub) GetHistory() [][]byte {
 }
 
 // Broadcast sends a message to all connected clients EXCEPT the sender
-func (h *Hub) Broadcast(msg []byte, exclude *webtransport.Session) {
+func (h *Hub) Broadcast(msg []byte, exclude *Client) {
 	h.mu.Lock()
 	h.history = append(h.history, msg) // Store update
 	defer h.mu.Unlock()
 
-	for s := range h.sessions {
-		if s == exclude {
+	for c := range h.sessions { // Iterate over Clients
+		if c == exclude {
 			continue
 		}
 		go func(sess *webtransport.Session) {
@@ -135,14 +156,16 @@ func (h *Hub) Broadcast(msg []byte, exclude *webtransport.Session) {
 			}
 			defer stream.Close()
 			stream.Write(msg)
-		}(s)
+		}(c.session) // Use the session from the Client struct
 	}
 }
 
 func handleSession(session *webtransport.Session) {
-	hub.Register(session)
+
+	client := hub.Register(session)
+
 	defer func() {
-		hub.Unregister(session)
+		hub.Unregister(client)
 		session.CloseWithError(0, "session closed")
 	}()
 
@@ -168,15 +191,14 @@ func handleSession(session *webtransport.Session) {
 		}
 		defer stream.Close()
 
-		fmt.Println("Client connected")
-
+		fmt.Printf("Client %d connected\n", client.id)
 		ticker := time.NewTicker(1 * time.Second)
 		counter := 0
 
 		for {
 			select {
 			case <-session.Context().Done():
-				fmt.Println("Client disconnected")
+				fmt.Printf("Client %d disconnected\n", client.id)
 				return
 			case <-ticker.C:
 				counter++
@@ -207,7 +229,7 @@ func handleSession(session *webtransport.Session) {
 			}
 
 			// Broadcast this message to EVERYONE ELSE
-			hub.Broadcast(buf, session)
+			hub.Broadcast(buf, client) // Pass the client struct for exclusion
 		}(stream)
 	}
 }
