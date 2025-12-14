@@ -1,31 +1,192 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
 import "./index.css";
 
-function hexToUint8Array(hex: string) {
-  return new Uint8Array(hex.match(/.{1,2}/g)!.map(byte => parseInt(byte, 16)));
+// Message type constants matching backend protocol
+const MSG_TYPE_COUNTER = 0x01;
+const MSG_TYPE_YJS_UPDATE = 0x02;
+
+// Configuration
+const RECONNECT_DELAY_MS = 2000;
+const SERVER_URL = "https://localhost:4433";
+
+function hexToUint8Array(hex: string): Uint8Array {
+  const matches = hex.match(/.{1,2}/g);
+  if (!matches) return new Uint8Array();
+  return new Uint8Array(matches.map(byte => parseInt(byte, 16)));
 }
 
 export function App() {
   const [messages, setMessages] = useState<string[]>([]);
   const [count, setCount] = useState<number>(0);
   const [status, setStatus] = useState<string>("Disconnected");
-  const transportRef = useRef<WebTransport>(null);
+  const [docText, setDocText] = useState<string>("");
 
+  const transportRef = useRef<WebTransport | null>(null);
   const yDocRef = useRef<Y.Doc>(new Y.Doc());
-  const [docText, setDocText] = useState("Type here to sync...");
+  const isConnectingRef = useRef<boolean>(false);
+  const shouldReconnectRef = useRef<boolean>(true);
 
-  // No separate serverText needed, docText IS the sync state
+  // Sync Yjs document to server
+  const syncDocument = useCallback(async (data: Uint8Array) => {
+    const transport = transportRef.current;
+    if (!transport) return;
 
+    try {
+      const stream = await transport.createBidirectionalStream();
+      const writer = stream.writable.getWriter();
+      await writer.write(data);
+      await writer.close();
+    } catch (e) {
+      console.error("Sync failed:", e);
+    }
+  }, []);
+
+  // Process incoming stream data
+  const readStream = useCallback(async (stream: ReadableStream<Uint8Array>) => {
+    const reader = stream.getReader();
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+
+        // First byte is message type
+        const msgType = value[0];
+        const payload = value.slice(1);
+
+        switch (msgType) {
+          case MSG_TYPE_COUNTER: {
+            const text = new TextDecoder().decode(payload);
+            setMessages(prev => [...prev.slice(-9), text]);
+            const counterValue = parseInt(text.split(":")[1]?.trim() || "0");
+            if (!isNaN(counterValue)) {
+              setCount(counterValue);
+            }
+            break;
+          }
+          case MSG_TYPE_YJS_UPDATE: {
+            // Create a copy to ensure proper ArrayBuffer type
+            const updateData = new Uint8Array(payload);
+            Y.applyUpdate(yDocRef.current, updateData, 'remote');
+            break;
+          }
+          default:
+            console.warn("Unknown message type:", msgType);
+        }
+      }
+    } catch (e) {
+      // Stream closed or error - this is normal on disconnect
+      if (!(e instanceof Error && e.message.includes('aborted'))) {
+        console.error("Stream error:", e);
+      }
+    }
+  }, []);
+
+  // Main connection function
+  const connect = useCallback(async () => {
+    if (isConnectingRef.current) return;
+    isConnectingRef.current = true;
+
+    try {
+      setStatus('Connecting...');
+
+      // Fetch the cert hash from the backend
+      const response = await fetch(`${SERVER_URL}/cert-hash`);
+      if (!response.ok) {
+        throw new Error(`Failed to fetch cert hash: ${response.status}`);
+      }
+      const data = await response.json();
+      const certHash = data.hash;
+
+      const hashBytes = hexToUint8Array(certHash);
+      const transport = new WebTransport(`${SERVER_URL}/counter`, {
+        serverCertificateHashes: [
+          {
+            algorithm: "sha-256",
+            value: hashBytes.buffer.slice(hashBytes.byteOffset, hashBytes.byteOffset + hashBytes.byteLength) as ArrayBuffer,
+          },
+        ],
+      });
+
+      transportRef.current = transport;
+
+      await transport.ready;
+      setStatus('Connected (QUIC)');
+
+      // Handle connection close for reconnection
+      transport.closed.then(() => {
+        setStatus('Disconnected');
+        transportRef.current = null;
+
+        if (shouldReconnectRef.current) {
+          console.log(`Reconnecting in ${RECONNECT_DELAY_MS}ms...`);
+          setTimeout(() => {
+            isConnectingRef.current = false;
+            connect();
+          }, RECONNECT_DELAY_MS);
+        }
+      }).catch((err) => {
+        console.error("Transport closed with error:", err);
+      });
+
+      // Handle incoming unidirectional streams
+      const streams = transport.incomingUnidirectionalStreams;
+      const reader = streams.getReader();
+
+      while (true) {
+        const { value: stream, done } = await reader.read();
+        if (done) break;
+        readStream(stream);
+      }
+    } catch (error) {
+      console.error("Connection failed:", error);
+      const errorMessage = error instanceof Error ? error.message : "Unknown error";
+      setStatus(`Error: ${errorMessage}`);
+
+      // Attempt reconnection on error
+      if (shouldReconnectRef.current) {
+        setTimeout(() => {
+          isConnectingRef.current = false;
+          connect();
+        }, RECONNECT_DELAY_MS);
+      }
+    } finally {
+      isConnectingRef.current = false;
+    }
+  }, [readStream]);
+
+  // Handle document text changes
+  const handleDocChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const newText = e.target.value;
+    const yDoc = yDocRef.current;
+    const yText = yDoc.getText('shared');
+
+    // Simple approach: delete all, insert new
+    yDoc.transact(() => {
+      if (yText.length > 0) {
+        yText.delete(0, yText.length);
+      }
+      if (newText.length > 0) {
+        yText.insert(0, newText);
+      }
+    });
+  }, []);
+
+  // Setup Yjs document listeners
   useEffect(() => {
     const yDoc = yDocRef.current;
     const yText = yDoc.getText('shared');
 
     // Initial display
-    setDocText(yText.toString() || "Type here to sync...");
+    const initialText = yText.toString();
+    if (initialText) {
+      setDocText(initialText);
+    }
 
-    const updateHandler = (update: Uint8Array, origin: any) => {
-      // If origin is 'remote', it applied an update from server, so DON'T send it back.
+    const updateHandler = (update: Uint8Array, origin: unknown) => {
+      // If origin is 'remote', don't send back
       if (origin !== 'remote') {
         syncDocument(update);
       }
@@ -36,159 +197,66 @@ export function App() {
 
     return () => {
       yDoc.off('update', updateHandler);
-    }
-  }, []);
+    };
+  }, [syncDocument]);
 
-  const connect = async () => {
-    try {
-      setStatus('Connecting...');
-
-      // Fetch the cert hash from the backend
-      try {
-        const response = await fetch("https://localhost:4433/cert-hash");
-        if (!response.ok) throw new Error("Failed to fetch cert hash");
-        const data = await response.json();
-        const certHash = data.hash;
-
-        const transport = new WebTransport("https://localhost:4433/counter", {
-          serverCertificateHashes: [
-            {
-              algorithm: "sha-256",
-              value: hexToUint8Array(certHash),
-            },
-          ],
-        });
-
-        transportRef.current = transport;
-
-        await transport.ready;
-        setStatus('Connected (QUIC)');
-
-        // Handle incoming unidirectional streams
-        const streams = transport.incomingUnidirectionalStreams;
-        const reader = streams.getReader();
-
-        while (true) {
-          const { value: stream, done } = await reader.read();
-          if (done) break;
-          readStream(stream);
-        }
-      } catch (err: any) {
-        console.error("Connection/Hash fetch failed", err);
-        setStatus(`Error: ${err?.message}`);
-        return;
-      }
-
-    } catch (error: any) {
-      console.error("Connection failed", error);
-      setStatus(`Error: ${error?.message}`);
-    }
-  };
-
-  const readStream = async (stream: any) => {
-    const reader = stream.getReader();
-
-    try {
-      while (true) {
-        const { value, done } = await reader.read(); // value is Uint8Array
-        if (done) break;
-
-        // Check if it's "Counter:" text or Yjs binary
-        // "Counter:" is [67, 111, 117, 110, 116, 101, 114, 58]
-        // Yjs updates usually start with decoding struct, often not ASCII text logic
-
-        const prefix = new TextDecoder().decode(value.slice(0, 8));
-        if (prefix === "Counter:") {
-          const text = new TextDecoder().decode(value);
-          setMessages(prev => [...prev.slice(-9), text]);
-          setCount(parseInt(text.split(":")[1]));
-        } else {
-          // Treat as Yjs Update
-          Y.applyUpdate(yDocRef.current, value, 'remote');
-        }
-      }
-    } catch (e) {
-      console.error("Stream error", e);
-    }
-  };
-
-  const syncDocument = async (data: Uint8Array) => {
-    if (!transportRef.current) return;
-    try {
-      const stream = await transportRef.current.createBidirectionalStream();
-      const writer = stream.writable.getWriter();
-
-      await writer.write(data);
-      await writer.close();
-    } catch (e) {
-      console.error("Sync failed", e);
-    }
-  };
-
-  const handleDocChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const newText = e.target.value;
-    const yDoc = yDocRef.current;
-    const yText = yDoc.getText('shared');
-
-    yDoc.transact(() => {
-      yText.delete(0, yText.length);
-      yText.insert(0, newText);
-    });
-  };
-
+  // Cleanup on unmount
   useEffect(() => {
     return () => {
+      shouldReconnectRef.current = false;
       if (transportRef.current) {
         transportRef.current.close();
+        transportRef.current = null;
       }
     };
   }, []);
 
+  const isConnected = status.includes('Connected');
+
   return (
-    <div style={{ padding: '20px', fontFamily: 'sans-serif' }}>
+    <div className="app-container">
       <h1>QUIC / Yjs Real-Time Sync</h1>
 
-      <h1>
+      <div className="counter-display">
         Counter: {count}
-      </h1>
+      </div>
 
-      <div style={{ marginBottom: '20px' }}>
-        Status: <strong>{status}</strong>
+      <div className="status-bar">
+        Status: <strong className={isConnected ? 'status-connected' : 'status-disconnected'}>
+          {status}
+        </strong>
       </div>
 
       <button
         onClick={connect}
-        disabled={status.includes('Connected')}
-        style={{ padding: '10px 20px', fontSize: '16px' }}
+        disabled={isConnected || status === 'Connecting...'}
+        className="connect-button"
       >
         {status === 'Disconnected' ? 'Start QUIC Stream' : 'Running...'}
       </button>
 
       <h3>Shared Document (Yjs + WebTransport):</h3>
-      <div style={{ marginBottom: '20px', display: 'flex', gap: '20px' }}>
-        <div style={{ flex: 1 }}>
-          <textarea
-            value={docText}
-            onChange={handleDocChange}
-            disabled={!status.includes('Connected')}
-            placeholder="Wait for connection..."
-            style={{ width: '100%', height: '300px', padding: '10px' }}
-          />
-        </div>
+      <div className="document-container">
+        <textarea
+          value={docText}
+          onChange={handleDocChange}
+          disabled={!isConnected}
+          placeholder={isConnected ? "Start typing to sync..." : "Connect to start..."}
+          className="document-textarea"
+        />
       </div>
 
       <h3>Incoming Messages:</h3>
-      <div style={{
-        background: '#f4f4f4',
-        padding: '10px',
-        borderRadius: '5px',
-        minHeight: '200px'
-      }}>
-        {messages.map((msg, i) => (
-          <div key={i} style={{ borderBottom: '1px solid #ddd', color: 'black' }}>
-            {msg}
-          </div>
-        ))}
+      <div className="messages-container">
+        {messages.length === 0 ? (
+          <div className="message-placeholder">No messages yet...</div>
+        ) : (
+          messages.map((msg, i) => (
+            <div key={i} className="message-item">
+              {msg}
+            </div>
+          ))
+        )}
       </div>
     </div>
   );

@@ -15,10 +15,15 @@ import (
 	"github.com/quic-go/webtransport-go"
 )
 
+// Message type constants (must match main.go)
+const (
+	testMsgTypeCounter   byte = 0x01
+	testMsgTypeYjsUpdate byte = 0x02
+)
+
 func TestE2E(t *testing.T) {
 	// 1. Build and start the server
 	cmd := exec.Command("go", "run", ".")
-	// Ensure we kill the server when test ends
 	defer func() {
 		if cmd.Process != nil {
 			cmd.Process.Kill()
@@ -50,17 +55,14 @@ func TestE2E(t *testing.T) {
 			if err := json.NewDecoder(resp.Body).Decode(&data); err == nil {
 				certHash = data["hash"]
 				ready = true
+				resp.Body.Close()
 				break
 			}
 			resp.Body.Close()
-		} else {
-			if err != nil {
-				t.Logf("Wait retry: %v", err)
-			} else {
-				t.Logf("Wait retry: status %d", resp.StatusCode)
-			}
+		} else if err != nil {
+			t.Logf("Wait retry %d: %v", i, err)
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 
 	if !ready {
@@ -69,11 +71,7 @@ func TestE2E(t *testing.T) {
 
 	t.Logf("Got certificate hash: %s", certHash)
 
-	// 2. Connect with WebTransport using the hash
-	// For Go client, we verify the hash manually if we want exact parity,
-	// but InsecureSkipVerify is enough to prove the server is reachable via QUIC.
-	// We check if the server accepts the connection.
-
+	// 2. Connect with WebTransport
 	dialer := webtransport.Dialer{
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
@@ -83,93 +81,92 @@ func TestE2E(t *testing.T) {
 		},
 	}
 
-	_, conn, err := dialer.Dial(context.Background(), "https://127.0.0.1:4433/counter", nil)
+	_, conn1, err := dialer.Dial(context.Background(), "https://127.0.0.1:4433/counter", nil)
 	if err != nil {
-		t.Fatalf("Failed to dial WebTransport: %v", err)
+		t.Fatalf("Failed to dial Client 1: %v", err)
 	}
-	defer conn.CloseWithError(0, "closing")
+	defer conn1.CloseWithError(0, "closing")
 
-	t.Log("Successfully connected via WebTransport!")
+	t.Log("Client 1 connected via WebTransport!")
 
-	// 3. Test Broadcast (Client 1 -> Client 2)
-
-	// Connect Client 2
+	// 3. Connect Client 2
 	_, conn2, err := dialer.Dial(context.Background(), "https://127.0.0.1:4433/counter", nil)
 	if err != nil {
 		t.Fatalf("Failed to dial Client 2: %v", err)
 	}
 	defer conn2.CloseWithError(0, "closing")
 
-	// Client 1 sends update
-	stream, err := conn.OpenStreamSync(context.Background())
+	t.Log("Client 2 connected!")
+
+	// Give server time to set up streams
+	time.Sleep(500 * time.Millisecond)
+
+	// 4. Test Broadcast (Client 1 -> Client 2)
+	stream, err := conn1.OpenStreamSync(context.Background())
 	if err != nil {
 		t.Fatalf("Failed to open bidirectional stream: %v", err)
 	}
-	// Note: We don't read from stream anymore, use fire-and-forget for updates
-	// But we must close it to trigger the server read completion
-	msg := "DocumentUpdatePayload"
-	if _, err := stream.Write([]byte(msg)); err != nil {
+
+	testPayload := []byte("TestYjsDocumentUpdate")
+	if _, err := stream.Write(testPayload); err != nil {
 		t.Fatalf("Failed to write to stream: %v", err)
 	}
 	stream.Close()
 
 	t.Log("Client 1 sent update")
 
-	// Client 2 should receive it via UniStream
-	// We might receive "Counter: ..." messages first, so we loop
+	// 5. Client 2 should receive it via UniStream with message envelope
 	found := false
-	timeout := time.After(5 * time.Second)
+	timeout := time.After(10 * time.Second)
 
 	for !found {
 		select {
 		case <-timeout:
 			t.Fatal("Timeout waiting for broadcast message on Client 2")
 		default:
-			// Non-blocking accept if possible? No, AcceptUniStream blocks.
-			// But we have timeout via context?
 			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 			uniStream, err := conn2.AcceptUniStream(ctx)
 			cancel()
 
 			if err != nil {
-				// verify if timeout or error
 				continue
 			}
 
-			// Do NOT use ReadAll, because one stream (Counter) is long-lived and never closes!
-			// Detect stream type (Counter vs Update)
-			chunk := make([]byte, 1024)
-			n, err := uniStream.Read(chunk)
+			// Read from stream
+			buf := make([]byte, 4096)
+			n, err := uniStream.Read(buf)
 			if err != nil && err != io.EOF {
 				continue
 			}
 
-			part := string(chunk[:n])
-			if len(part) >= 8 && part[:8] == "Counter:" {
+			if n == 0 {
 				continue
 			}
 
-			rest, _ := io.ReadAll(uniStream)
-			full := part + string(rest)
+			// Check message type
+			msgType := buf[0]
+			payload := buf[1:n]
 
-			t.Logf("Client 2 received: %s", full)
+			t.Logf("Client 2 received type=%d payload=%s", msgType, string(payload))
 
-			if full == msg {
+			if msgType == testMsgTypeYjsUpdate && string(payload) == string(testPayload) {
 				found = true
 				t.Log("Broadcast test passed!")
 			}
 		}
 	}
 
-	// 4. Test History (Client 3 connects and gets history)
+	// 6. Test History (Client 3 connects and gets the previous update)
 	_, conn3, err := dialer.Dial(context.Background(), "https://127.0.0.1:4433/counter", nil)
 	if err != nil {
 		t.Fatalf("Failed to dial Client 3: %v", err)
 	}
 	defer conn3.CloseWithError(0, "closing")
 
+	t.Log("Client 3 connected, checking history...")
+
 	foundHistory := false
-	timeoutHistory := time.After(5 * time.Second)
+	timeoutHistory := time.After(10 * time.Second)
 
 	for !foundHistory {
 		select {
@@ -179,30 +176,32 @@ func TestE2E(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 			uniStream, err := conn3.AcceptUniStream(ctx)
 			cancel()
+
 			if err != nil {
 				continue
 			}
 
-			chunk := make([]byte, 1024)
-			n, err := uniStream.Read(chunk)
+			buf := make([]byte, 4096)
+			n, err := uniStream.Read(buf)
 			if err != nil && err != io.EOF {
 				continue
 			}
 
-			part := string(chunk[:n])
-			if len(part) >= 8 && part[:8] == "Counter:" {
+			if n == 0 {
 				continue
 			}
 
-			rest, _ := io.ReadAll(uniStream)
-			full := part + string(rest)
+			msgType := buf[0]
+			payload := buf[1:n]
 
-			t.Logf("Client 3 received: %s", full)
+			t.Logf("Client 3 received type=%d payload=%s", msgType, string(payload))
 
-			if full == msg {
+			if msgType == testMsgTypeYjsUpdate && string(payload) == string(testPayload) {
 				foundHistory = true
 				t.Log("History test passed!")
 			}
 		}
 	}
+
+	t.Log("All E2E tests passed!")
 }
