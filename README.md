@@ -564,52 +564,115 @@ The new client receives all updates and applies them in order, reconstructing th
 
 ### The Trust Problem
 
-Browsers don't trust self-signed certificates. Normally, you'd see a "Your connection is not private" error.
+Browsers don't trust self-signed certificates. Normally, you'd see a "Your connection is not private" error and need to click through "Advanced > Proceed anyway".
 
-### The Solution: Certificate Hash Pinning
+### The Solution: Automatic Certificate Acceptance via Hash Pinning
 
-WebTransport allows **pinning** to a specific certificate hash:
+This project **automatically bypasses** the certificate warning using WebTransport's **Certificate Hash Pinning** feature. Here's exactly how it works:
+
+#### Step 1: Backend Generates Certificate and Calculates Hash
+
+**`generate_cert.go`** creates a self-signed certificate:
+```go
+derBytes, err := x509.CreateCertificate(...)  // Self-signed cert
+```
+
+**`main.go`** calculates its SHA-256 hash:
+```go
+hash := sha256.Sum256(cert.Certificate[0])
+certHash := hex.EncodeToString(hash[:])
+log.Printf("Certificate hash: %s", certHash)
+```
+
+#### Step 2: Backend Serves the Hash via HTTP Endpoint
+
+```go
+http.HandleFunc("/cert-hash", func(w http.ResponseWriter, r *http.Request) {
+    json.NewEncoder(w).Encode(map[string]string{"hash": certHash})
+})
+```
+
+#### Step 3: Frontend Fetches Hash and Pins to It
 
 ```tsx
-new WebTransport(url, {
-    serverCertificateHashes: [{
-        algorithm: "sha-256",
-        value: hashBytes,  // SHA-256 of the certificate
-    }],
+// Fetch the hash dynamically
+const response = await fetch("https://localhost:4433/cert-hash");
+const { hash } = await response.json();
+
+// Use the hash to trust this specific certificate
+const transport = new WebTransport("https://localhost:4433/counter", {
+    serverCertificateHashes: [
+        {
+            algorithm: "sha-256",
+            value: hashBytes,  // The SHA-256 hash of the certificate
+        },
+    ],
 });
 ```
 
-This tells the browser: "I know this certificate isn't from a trusted CA, but I trust THIS specific certificate."
+### Why This Works
 
-### The Flow
+The `serverCertificateHashes` option is a **WebTransport-specific feature** that tells the browser:
+
+> "I know this certificate isn't signed by a trusted CA, but I trust THIS SPECIFIC certificate because I know its exact hash."
+
+This **bypasses** the normal certificate chain validation that would require either:
+- A certificate from a trusted CA (Let's Encrypt, etc.)
+- Manually clicking "Advanced > Proceed" in Chrome
+
+### The Complete Flow
 
 ```
-┌─────────────┐                    ┌─────────────┐
-│   Browser   │                    │   Server    │
-└──────┬──────┘                    └──────┬──────┘
-       │                                  │
-       │  1. GET /cert-hash (HTTPS/TCP)   │
-       │─────────────────────────────────>│
-       │                                  │
-       │  2. {"hash": "abc123..."}        │
-       │<─────────────────────────────────│
-       │                                  │
-       │  3. WebTransport (QUIC) with     │
-       │     serverCertificateHashes      │
-       │─────────────────────────────────>│
-       │                                  │
-       │  4. Connection established! ✓    │
-       │<════════════════════════════════>│
+┌─────────────┐                         ┌─────────────┐
+│   Browser   │                         │   Server    │
+└──────┬──────┘                         └──────┬──────┘
+       │                                       │
+       │  1. fetch("/cert-hash") via TCP       │
+       │──────────────────────────────────────>│
+       │                                       │
+       │  2. {"hash": "abc123..."}             │
+       │<──────────────────────────────────────│
+       │                                       │
+       │  3. WebTransport connect (QUIC) with  │
+       │     serverCertificateHashes=[hash]    │
+       │──────────────────────────────────────>│
+       │                                       │
+       │  4. Browser checks: does the server's │
+       │     certificate match the pinned hash?│
+       │     YES → Trust it automatically! ✓   │
+       │                                       │
+       │  5. Connection established            │
+       │<═════════════════════════════════════>│
+```
+
+### Important Limitations
+
+| Requirement | Value | Reason |
+|-------------|-------|--------|
+| **Max certificate validity** | 14 days | Browser security requirement |
+| **Hash algorithm** | SHA-256 only | WebTransport specification |
+| **Browser support** | Chrome, Edge | Chromium-based browsers |
+
+The 14-day limit is enforced by browsers for security. That's why `generate_cert.go` creates certificates valid for only **10 days**:
+
+```go
+NotAfter: time.Now().Add(time.Hour * 24 * 10), // 10 days
 ```
 
 ### Why Two Servers?
 
-The Go backend runs **two** servers:
+The Go backend runs **two** servers on the same port:
 
-1. **QUIC/HTTP3 Server** (UDP port 4433): For WebTransport
+1. **QUIC/HTTP3 Server** (UDP port 4433): For WebTransport connections
 2. **TCP/HTTPS Server** (TCP port 4433): For the `/cert-hash` endpoint
 
-This is because `fetch()` in browsers uses TCP, not QUIC. So we need a TCP endpoint to serve the certificate hash before the WebTransport connection can be established.
+This is because `fetch()` in browsers uses TCP, not QUIC. We need a TCP endpoint to serve the certificate hash **before** the WebTransport (QUIC) connection can be established.
+
+### Security Note
+
+This approach is designed for **local development only**. In production, you should use:
+- A proper certificate from a trusted CA (e.g., Let's Encrypt)
+- Standard TLS validation (no hash pinning needed)
 
 ---
 
