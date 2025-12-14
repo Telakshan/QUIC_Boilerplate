@@ -48,3 +48,5 @@ backend/certs/
 
 # Backend binaries
 backend/main
+
+.vscode
