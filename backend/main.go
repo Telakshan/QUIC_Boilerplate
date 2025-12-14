@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"crypto/sha256"
@@ -83,14 +84,86 @@ func main() {
 	}
 }
 
+// Hub maintains the set of active clients and message history
+type Hub struct {
+	sessions map[*webtransport.Session]bool
+	history  [][]byte
+	mu       sync.Mutex
+}
+
+var hub = Hub{
+	sessions: make(map[*webtransport.Session]bool),
+	history:  make([][]byte, 0),
+}
+
+func (h *Hub) Register(s *webtransport.Session) {
+	h.mu.Lock()
+	h.sessions[s] = true
+	h.mu.Unlock()
+}
+
+func (h *Hub) Unregister(s *webtransport.Session) {
+	h.mu.Lock()
+	delete(h.sessions, s)
+	h.mu.Unlock()
+}
+
+func (h *Hub) GetHistory() [][]byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	// Return a copy to be safe
+	dst := make([][]byte, len(h.history))
+	copy(dst, h.history)
+	return dst
+}
+
+// Broadcast sends a message to all connected clients EXCEPT the sender
+func (h *Hub) Broadcast(msg []byte, exclude *webtransport.Session) {
+	h.mu.Lock()
+	h.history = append(h.history, msg) // Store update
+	defer h.mu.Unlock()
+
+	for s := range h.sessions {
+		if s == exclude {
+			continue
+		}
+		go func(sess *webtransport.Session) {
+			// Open a new unidirectional stream for the update
+			stream, err := sess.OpenUniStream()
+			if err != nil {
+				return
+			}
+			defer stream.Close()
+			stream.Write(msg)
+		}(s)
+	}
+}
+
 func handleSession(session *webtransport.Session) {
-	defer session.CloseWithError(0, "session closed")
+	hub.Register(session)
+	defer func() {
+		hub.Unregister(session)
+		session.CloseWithError(0, "session closed")
+	}()
+
+	// Send existing history to the new client
+	history := hub.GetHistory()
+	for _, msg := range history {
+		go func(m []byte) {
+			stream, err := session.OpenUniStream()
+			if err != nil {
+				return
+			}
+			defer stream.Close()
+			stream.Write(m)
+		}(msg)
+	}
 
 	// Start the counter stream (Server -> Client)
 	go func() {
-		stream, error := session.OpenUniStream()
-		if error != nil {
-			log.Printf("error opening stream: %s", error)
+		stream, err := session.OpenUniStream()
+		if err != nil {
+			log.Printf("error opening stream: %s", err)
 			return
 		}
 		defer stream.Close()
@@ -108,17 +181,16 @@ func handleSession(session *webtransport.Session) {
 			case <-ticker.C:
 				counter++
 				msg := fmt.Sprintf("Counter: %d", counter)
-
+				// We don't use broadcast here, just local stream to this client
 				_, err := stream.Write([]byte(msg))
 				if err != nil {
-					log.Printf("error writing to stream: %s", err)
 					return
 				}
 			}
 		}
 	}()
 
-	// Accept incoming streams (Client -> Server) and echo back
+	// Accept incoming streams (Client -> Server) and BROADCAST to all others
 	for {
 		stream, err := session.AcceptStream(session.Context())
 		if err != nil {
@@ -127,10 +199,15 @@ func handleSession(session *webtransport.Session) {
 		}
 		go func(str *webtransport.Stream) {
 			defer str.Close()
-			_, err := io.Copy(str, str)
+			// Read the whole message (document update)
+			buf, err := io.ReadAll(str)
 			if err != nil {
-				log.Printf("echo failed: %v", err)
+				log.Printf("read failed: %v", err)
+				return
 			}
+
+			// Broadcast this message to EVERYONE ELSE
+			hub.Broadcast(buf, session)
 		}(stream)
 	}
 }
