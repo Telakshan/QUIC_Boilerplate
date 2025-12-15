@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
 import "./index.css";
+import { calculateDiff } from "./utils/Utils";
 
 // Message type constants matching backend protocol
 const MSG_TYPE_COUNTER = 0x01;
@@ -101,7 +102,7 @@ export function App() {
       const certHash = data.hash;
 
       const hashBytes = hexToUint8Array(certHash);
-      const transport = new WebTransport(`${SERVER_URL}/counter`, {
+      const transport = new WebTransport(`${SERVER_URL}/connect`, {
         serverCertificateHashes: [
           {
             algorithm: "sha-256",
@@ -157,19 +158,26 @@ export function App() {
     }
   }, [readStream]);
 
-  // Handle document text changes
+  // Handle document text changes with proper CRDT incremental updates
   const handleDocChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const newText = e.target.value;
     const yDoc = yDocRef.current;
     const yText = yDoc.getText('shared');
+    const oldText = yText.toString();
 
-    // Simple approach: delete all, insert new
+    // Skip if no change
+    if (newText === oldText) return;
+
+    // Calculate minimal diff to preserve CRDT merge semantics
+    const { position, deleteCount, insertText } = calculateDiff(oldText, newText);
+
+    // Apply only the changed portion
     yDoc.transact(() => {
-      if (yText.length > 0) {
-        yText.delete(0, yText.length);
+      if (deleteCount > 0) {
+        yText.delete(position, deleteCount);
       }
-      if (newText.length > 0) {
-        yText.insert(0, newText);
+      if (insertText.length > 0) {
+        yText.insert(position, insertText);
       }
     });
   }, []);

@@ -78,7 +78,7 @@ func createWebTransportServer(port string, cert tls.Certificate, certHash string
 
 	// Register HTTP handlers
 	http.HandleFunc("/cert-hash", createCertHashHandler(certHash))
-	http.HandleFunc("/counter", createWebTransportHandler(wt))
+	http.HandleFunc("/connect", createWebTransportHandler(wt))
 
 	return wt
 }
