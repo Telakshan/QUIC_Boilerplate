@@ -12,7 +12,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -28,41 +27,71 @@ type Client struct {
 
 func main() {
 
-	certFile, keyFile, err := generateCert()
-	if err != nil {
-		log.Fatal(err)
-	}
+	// Use mkcert generated certificates
+	certFile := "certs/localhost.pem"
+	keyFile := "certs/localhost-key.pem"
 
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("Failed to load key pair: %v", err)
 	}
 
+	// Calculate and print the hash for debugging
 	hash := sha256.Sum256(cert.Certificate[0])
 	certHash := hex.EncodeToString(hash[:])
-	fmt.Printf("\n--- COPY THIS HASH TO FRONTEND ---\n")
-	fmt.Printf("%s\n", certHash)
-	fmt.Printf("----------------------------------\n\n")
+	log.Printf("Server Certificate Hash: %s", certHash)
+
+	// TLS Config
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h3"}, // Crucial for ALPN to work
+	}
 
 	wt := webtransport.Server{
 		H3: http3.Server{
-			Addr: ":4433",
+			Addr:      ":4434",
+			TLSConfig: tlsConfig,
+			QUICConfig: &quic.Config{
+				MaxIncomingStreams:    10000,
+				MaxIncomingUniStreams: 10000,
+			},
 		},
 		CheckOrigin: func(r *http.Request) bool {
 			return true
 		},
 	}
 
+	// Endpoint to expose the certificate hash for WebTransport clients
 	http.HandleFunc("/cert-hash", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"hash": certHash})
+		fmt.Fprintf(w, `{"hash":"%s"}`, certHash)
 	})
 
 	http.HandleFunc("/counter", func(w http.ResponseWriter, r *http.Request) {
+		// Advertize HTTP/3
+		w.Header().Set("Alt-Svc", `h3=":4434"; ma=2592000`)
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+
+		log.Printf("Incoming Request: Proto=%s, Method=%s, Remote=%s", r.Proto, r.Method, r.RemoteAddr)
+
+		// Try to upgrade to WebTransport
 		session, err := wt.Upgrade(w, r)
 		if err != nil {
-			log.Printf("upgrading failed: %s", err)
+			// If upgrade fails...
+			log.Printf("Upgrade Error: %s", err)
+
+			// 1. If it's a GET request (Standard Browser Navigation), return 200 OK
+			// so the browser sees the Alt-Svc header and caches it.
+			if r.Method == "GET" {
+				log.Printf("Bootstrapping Alt-Svc for GET request")
+				w.WriteHeader(200)
+				w.Write([]byte("Use HTTP/3 (QUIC) to connect."))
+				return
+			}
+
+			// 2. If it's a CONNECT request (Actual WebTransport Attempt), returning 200 OK
+			// with invalid body will confuse the browser. Return the error.
 			w.WriteHeader(500)
 			return
 		}
@@ -70,22 +99,12 @@ func main() {
 		go handleSession(session)
 	})
 
-	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-	}
-
-	wt.H3.TLSConfig = tlsConfig
-	wt.H3.QUICConfig = &quic.Config{
-		MaxIncomingStreams:    10000,
-		MaxIncomingUniStreams: 10000,
-	}
-
-	log.Println("Listening on :4433 (QUIC)")
+	log.Println("Listening on :4434 (QUIC)")
 
 	// Start TCP server for HTTPS requests (required for fetch /cert-hash)
 	go func() {
-		log.Println("Listening on :4433 (TCP/HTTPS)")
-		if err := http.ListenAndServeTLS(":4433", certFile, keyFile, nil); err != nil {
+		log.Println("Listening on :4434 (TCP/HTTPS)")
+		if err := http.ListenAndServeTLS(":4434", certFile, keyFile, nil); err != nil {
 			log.Fatal(err)
 		}
 	}()

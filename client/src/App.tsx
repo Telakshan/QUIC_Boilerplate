@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
 import "./index.css";
 
+
 function hexToUint8Array(hex: string) {
   return new Uint8Array(hex.match(/.{1,2}/g)!.map(byte => parseInt(byte, 16)));
 }
@@ -43,40 +44,36 @@ export function App() {
     try {
       setStatus('Connecting...');
 
-      // Fetch the cert hash from the backend
-      try {
-        const response = await fetch("https://localhost:4433/cert-hash");
-        if (!response.ok) throw new Error("Failed to fetch cert hash");
-        const data = await response.json();
-        const certHash = data.hash;
+      // Step 1: Fetch the certificate hash from the backend
+      const hashResponse = await fetch("https://localhost:4434/cert-hash");
+      if (!hashResponse.ok) {
+        throw new Error("Failed to fetch cert hash");
+      }
+      const { hash: certHash } = await hashResponse.json();
 
-        const transport = new WebTransport("https://localhost:4433/counter", {
-          serverCertificateHashes: [
-            {
-              algorithm: "sha-256",
-              value: hexToUint8Array(certHash),
-            },
-          ],
-        });
+      // Step 2: Connect using the hash for certificate pinning
+      const transport = new WebTransport("https://localhost:4434/counter", {
+        serverCertificateHashes: [
+          {
+            algorithm: "sha-256",
+            value: hexToUint8Array(certHash),
+          },
+        ],
+      });
 
-        transportRef.current = transport;
+      transportRef.current = transport;
 
-        await transport.ready;
-        setStatus('Connected (QUIC)');
+      await transport.ready;
+      setStatus('Connected (QUIC)');
 
-        // Handle incoming unidirectional streams
-        const streams = transport.incomingUnidirectionalStreams;
-        const reader = streams.getReader();
+      // Handle incoming unidirectional streams
+      const streams = transport.incomingUnidirectionalStreams;
+      const reader = streams.getReader();
 
-        while (true) {
-          const { value: stream, done } = await reader.read();
-          if (done) break;
-          readStream(stream);
-        }
-      } catch (err: any) {
-        console.error("Connection/Hash fetch failed", err);
-        setStatus(`Error: ${err?.message}`);
-        return;
+      while (true) {
+        const { value: stream, done } = await reader.read();
+        if (done) break;
+        readStream(stream);
       }
 
     } catch (error: any) {
